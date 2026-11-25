@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
+import { setDiagnosticView } from "@/lib/feedback/diagnostics";
 import type { ProjectLibraryEntry } from "../ProjectBrowserDialog";
 import type { EditorProjectData } from "../projectPersistence";
 
@@ -6,7 +7,9 @@ export function useProjectState() {
 	const [videoPath, setVideoPath] = useState<string | null>(null);
 	const [videoSourcePath, setVideoSourcePath] = useState<string | null>(null);
 	const [currentProjectPath, setCurrentProjectPath] = useState<string | null>(null);
+	const [openedSavedProject, setOpenedSavedProject] = useState(false);
 	const [projectLibraryLoading, setProjectLibraryLoading] = useState(true);
+	const [projectLibraryError, setProjectLibraryError] = useState<string | null>(null);
 	const [projectLibraryEntries, setProjectLibraryEntries] = useState<ProjectLibraryEntry[]>([]);
 	const [projectBrowserOpen, setProjectBrowserOpen] = useState(false);
 	const [isEditingProjectName, setIsEditingProjectName] = useState(false);
@@ -22,6 +25,10 @@ export function useProjectState() {
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 
+	useLayoutEffect(() => {
+		setDiagnosticView(projectBrowserOpen ? "home" : "editor");
+	}, [projectBrowserOpen]);
+
 	return {
 		videoPath,
 		setVideoPath,
@@ -29,8 +36,12 @@ export function useProjectState() {
 		setVideoSourcePath,
 		currentProjectPath,
 		setCurrentProjectPath,
+		openedSavedProject,
+		setOpenedSavedProject,
 		projectLibraryLoading,
 		setProjectLibraryLoading,
+		projectLibraryError,
+		setProjectLibraryError,
 		projectLibraryEntries,
 		setProjectLibraryEntries,
 		projectBrowserOpen,

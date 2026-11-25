@@ -1,14 +1,20 @@
 /* biome-ignore-all lint/correctness/useExhaustiveDependencies: editor state setters are stable and initial source loading intentionally runs once per launch configuration. */
-import { type MutableRefObject, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
+import { toast } from "@/components/ui/toast";
+import { translate as t } from "@/i18n/runtime";
+import { beginAppOperation, setDiagnosticView } from "@/lib/feedback/diagnostics";
+import { getPaddingPreference, loadEditorPreferences } from "../editorPreferences";
 import { fromFileUrl, resolveVideoUrl } from "../projectPersistence";
 import type { getDevOpenRecordingConfig, getSmokeExportConfig } from "../smokeExportConfig";
 import type { useAppearanceState } from "../state/useAppearanceState";
 import type { useProjectState } from "../state/useProjectState";
 import type { useTimelineState } from "../state/useTimelineState";
-import { DEFAULT_WEBCAM_TIME_OFFSET_MS } from "../types";
+import { type CaptureSourceKind, DEFAULT_WEBCAM_TIME_OFFSET_MS } from "../types";
+import { shouldLoopWebcamSource } from "../videoPlayback/webcamSync";
 
 type SessionPresentation = {
 	hideOverlayCursorByDefault?: boolean;
+	captureSourceKind?: CaptureSourceKind;
 	nativeCaptureUnavailable?: boolean;
 };
 
@@ -19,7 +25,6 @@ type Input = {
 	smokeConfig: ReturnType<typeof getSmokeExportConfig>;
 	devConfig: ReturnType<typeof getDevOpenRecordingConfig>;
 	videoSourcePath: string | null;
-	pendingFreshRecordingAutoZoomPathRef: MutableRefObject<string | null>;
 	applyLoadedProject: (candidate: unknown, path?: string | null) => Promise<boolean>;
 	resetSourceScopedEditorState: () => void;
 	applySessionPresentation: (session: SessionPresentation | null | undefined) => void;
@@ -32,7 +37,6 @@ export function useInitialEditorSource({
 	smokeConfig,
 	devConfig,
 	videoSourcePath,
-	pendingFreshRecordingAutoZoomPathRef,
 	applyLoadedProject,
 	resetSourceScopedEditorState,
 	applySessionPresentation,
@@ -48,12 +52,18 @@ export function useInitialEditorSource({
 		initialLoadStartedRef.current = true;
 
 		async function loadInitialData() {
+			const operation = beginAppOperation("editor.open");
 			try {
+				operation.step("recording-handoff");
+				const recording = await window.electronAPI.waitForRecordingEditor?.();
+				if (recording?.error) throw new Error(recording.error);
 				if (smokeConfig.enabled && smokeConfig.projectPath) {
+					operation.step("smoke-project");
 					const result = await window.electronAPI.openProjectFileAtPath(
 						smokeConfig.projectPath,
 					);
 					if (!result.success || !result.project) {
+						operation.finish("failed");
 						project.setError(
 							`Smoke export failed to load project ${smokeConfig.projectPath}: ${result.error || result.message || "unknown error"}`,
 						);
@@ -65,16 +75,23 @@ export function useInitialEditorSource({
 							result.path ?? smokeConfig.projectPath,
 						))
 					) {
+						operation.finish("failed");
 						project.setError(
 							`Smoke export could not apply project ${smokeConfig.projectPath}`,
 						);
 						return;
 					}
 					project.setError(null);
+					if (result.recovered)
+						toast.warning(
+							t("editor.projectRecovered", "Recovered the previous saved version"),
+						);
+					operation.finish("succeeded");
 					return;
 				}
 
 				if (!smokeConfig.enabled && devConfig.inputPath) {
+					operation.step("development-media");
 					const sourcePath = fromFileUrl(devConfig.inputPath);
 					const webcamPath = devConfig.webcamInputPath
 						? fromFileUrl(devConfig.webcamInputPath)
@@ -94,21 +111,23 @@ export function useInitialEditorSource({
 					project.setCurrentProjectPath(null);
 					project.setLastSavedSnapshot(null);
 					resetSourceScopedEditorState();
-					pendingFreshRecordingAutoZoomPathRef.current =
-						appearance.autoApplyFreshRecordingAutoZooms ? sourceUrl : null;
 					appearance.setWebcam((previous) => ({
 						...previous,
 						visibleRanges: undefined,
 						enabled: Boolean(webcamPath),
 						sourcePath: webcamPath,
+						loop: Boolean(webcamPath),
 						timeOffsetMs: DEFAULT_WEBCAM_TIME_OFFSET_MS,
 					}));
 					project.setError(null);
+					operation.finish("succeeded");
 					return;
 				}
 
 				if (smokeConfig.enabled) {
+					operation.step("smoke-media");
 					if (!smokeConfig.inputPath) {
+						operation.finish("failed");
 						project.setError("Smoke export input path is missing.");
 						return;
 					}
@@ -131,12 +150,12 @@ export function useInitialEditorSource({
 					project.setCurrentProjectPath(null);
 					project.setLastSavedSnapshot(null);
 					resetSourceScopedEditorState();
-					pendingFreshRecordingAutoZoomPathRef.current = null;
 					appearance.setWebcam((previous) => ({
 						...previous,
 						visibleRanges: undefined,
 						enabled: Boolean(webcamPath),
 						sourcePath: webcamPath,
+						loop: Boolean(webcamPath),
 						timeOffsetMs: DEFAULT_WEBCAM_TIME_OFFSET_MS,
 						shadow: smokeConfig.webcamShadow ?? previous.shadow,
 						size: smokeConfig.webcamSize ?? previous.size,
@@ -144,18 +163,41 @@ export function useInitialEditorSource({
 						height: smokeConfig.webcamSize ?? previous.height ?? previous.size,
 					}));
 					project.setError(null);
+					operation.finish("succeeded");
 					return;
 				}
 
+				operation.step("restore-project");
 				const currentProject = await window.electronAPI.loadCurrentProjectFile();
 				if (
 					currentProject.success &&
 					currentProject.project &&
 					(await applyLoadedProject(currentProject.project, currentProject.path ?? null))
 				) {
+					if (currentProject.recovered)
+						toast.warning(
+							t("editor.projectRecovered", "Recovered the previous saved version"),
+						);
+					operation.finish("succeeded");
 					return;
 				}
 
+				if (
+					!currentProject.success &&
+					currentProject.path &&
+					currentProject.missingRecordingPath
+				) {
+					operation.step("missing-recording");
+					operation.finish("failed");
+					project.setCurrentProjectPath(currentProject.path);
+					project.setError(
+						currentProject.error ||
+							currentProject.message ||
+							"Project video file not found",
+					);
+					return;
+				}
+				operation.step("restore-recording-session");
 				const sessionResult = await window.electronAPI.getCurrentRecordingSession?.();
 				if (sessionResult?.success && sessionResult.session?.videoPath) {
 					const sourcePath = fromFileUrl(sessionResult.session.videoPath);
@@ -165,24 +207,41 @@ export function useInitialEditorSource({
 					project.setCurrentProjectPath(null);
 					project.setLastSavedSnapshot(null);
 					resetSourceScopedEditorState();
-					pendingFreshRecordingAutoZoomPathRef.current =
-						appearance.autoApplyFreshRecordingAutoZooms ? sourceUrl : null;
 					applySessionPresentation(sessionResult.session);
+					appearance.setPadding(
+						getPaddingPreference(
+							loadEditorPreferences(),
+							sessionResult.session.captureSourceKind ?? null,
+						),
+					);
 					appearance.setWebcam((previous) => ({
 						...previous,
 						visibleRanges: undefined,
 						enabled: Boolean(sessionResult.session?.webcamPath),
 						sourcePath: sessionResult.session?.webcamPath ?? null,
+						loop: shouldLoopWebcamSource(
+							sourcePath,
+							sessionResult.session?.webcamPath ?? null,
+							sessionResult.session?.timeOffsetMs,
+						),
 						timeOffsetMs:
 							sessionResult.session?.timeOffsetMs ?? DEFAULT_WEBCAM_TIME_OFFSET_MS,
 					}));
+					operation.finish("succeeded");
 					return;
 				}
 
+				operation.step("restore-media");
 				const currentVideo = await window.electronAPI.getCurrentVideoPath();
 				if (!currentVideo.success || !currentVideo.path) {
 					// An empty session is the normal dashboard launch, not a load failure.
+					operation.step("open-home");
+					setDiagnosticView("home");
+					const home = beginAppOperation("home.open", operation.id);
+					home.step("empty-session");
 					project.setProjectBrowserOpen(true);
+					home.finish("succeeded");
+					operation.finish("succeeded");
 					return;
 				}
 				const sourcePath = fromFileUrl(currentVideo.path);
@@ -191,16 +250,18 @@ export function useInitialEditorSource({
 				project.setCurrentProjectPath(null);
 				project.setLastSavedSnapshot(null);
 				resetSourceScopedEditorState();
-				pendingFreshRecordingAutoZoomPathRef.current = null;
 				applySessionPresentation(null);
 				appearance.setWebcam((previous) => ({
 					...previous,
 					visibleRanges: undefined,
 					enabled: false,
 					sourcePath: null,
+					loop: false,
 					timeOffsetMs: DEFAULT_WEBCAM_TIME_OFFSET_MS,
 				}));
+				operation.finish("succeeded");
 			} catch (error) {
+				operation.finish("failed");
 				project.setError(`Error loading video: ${String(error)}`);
 			} finally {
 				project.setLoading(false);
@@ -226,6 +287,14 @@ export function useInitialEditorSource({
 				visibleRanges: undefined,
 				enabled: Boolean(webcamPath),
 				sourcePath: webcamPath,
+				loop:
+					webcamPath === previous.sourcePath && previous.loop !== undefined
+						? previous.loop
+						: shouldLoopWebcamSource(
+								sessionSourcePath,
+								webcamPath,
+								session.timeOffsetMs,
+							),
 				timeOffsetMs: webcamPath
 					? (session.timeOffsetMs ?? previous.timeOffsetMs)
 					: DEFAULT_WEBCAM_TIME_OFFSET_MS,
@@ -247,10 +316,4 @@ export function useInitialEditorSource({
 			cancelled = true;
 		};
 	}, [appearance.webcam.sourcePath, appearance.setResolvedWebcamVideoUrl]);
-
-	useEffect(() => {
-		if (!appearance.autoApplyFreshRecordingAutoZooms) {
-			pendingFreshRecordingAutoZoomPathRef.current = null;
-		}
-	}, [appearance.autoApplyFreshRecordingAutoZooms, pendingFreshRecordingAutoZoomPathRef]);
 }

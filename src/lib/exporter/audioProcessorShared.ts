@@ -16,6 +16,18 @@ export const MP4_AUDIO_CODEC = "mp4a.40.2";
 export const OFFLINE_AUDIO_SAMPLE_RATE = 48_000;
 export const OFFLINE_ENCODE_CHUNK_FRAMES = 1024;
 export const OFFLINE_CHUNK_DURATION_SEC = 30;
+export const MAX_CODEC_PRIMING_OFFSET_US = 45_000;
+
+export function resolveAudioTimestampOffsetUs(firstChunkTimestampUs: number): number {
+	if (firstChunkTimestampUs < 0) {
+		return firstChunkTimestampUs;
+	}
+	if (firstChunkTimestampUs <= MAX_CODEC_PRIMING_OFFSET_US) {
+		return firstChunkTimestampUs;
+	}
+	return 0;
+}
+
 const OFFLINE_MIX_SOFT_LIMITER_THRESHOLD = 0.9;
 const OFFLINE_MIX_SOFT_LIMITER_CEILING = 0.985;
 
@@ -106,7 +118,18 @@ export function hasNonDefaultSourceTrackSettings(
 	);
 }
 
+export function hasClipSourceAudioOverrides(
+	clips?: ClipRegion[],
+	settingsByClip?: Record<string, SourceAudioTrackSettings>,
+): boolean {
+	return (clips ?? []).some((clip) =>
+		hasNonDefaultSourceTrackSettings(settingsByClip?.[clip.id]),
+	);
+}
+
 export interface TimelineSlice {
+	/** Clip overrides are resolved against project defaults before scheduling. */
+	sourceGains?: Record<SourceTrackId | "embedded", number>;
 	outputStartMs?: number;
 	sourceStartMs: number;
 	sourceEndMs: number;
@@ -116,7 +139,12 @@ export interface TimelineSlice {
 export interface PreparedOfflineRender {
 	usesClipTimeline?: boolean;
 	mainBufferEntry: { buffer: AudioBuffer; gain: number } | null;
-	companionEntries: Array<{ buffer: AudioBuffer; startDelaySec: number; gain: number }>;
+	companionEntries: Array<{
+		buffer: AudioBuffer;
+		startDelaySec: number;
+		gain: number;
+		trackId?: SourceTrackId;
+	}>;
 	regionEntries: Array<{ buffer: AudioBuffer; region: AudioRegion }>;
 	mutedSourceOutputRangesSec: Array<{ startSec: number; endSec: number }>;
 	slices: TimelineSlice[];

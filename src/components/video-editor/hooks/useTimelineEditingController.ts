@@ -1,11 +1,13 @@
 import type { Dispatch, MutableRefObject, RefObject, SetStateAction } from "react";
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { toast } from "@/components/ui/toast";
 import type { useI18n } from "@/contexts/I18nContext";
 import type { useShortcuts } from "@/contexts/ShortcutsContext";
+import { translate } from "@/i18n/runtime";
 import { useVideoEditorAudio } from "../audio/useVideoEditorAudio";
 import type { useAppearanceState } from "../state/useAppearanceState";
 import type { useTimelineState } from "../state/useTimelineState";
+import { placeSpanAfter } from "../timeline/hooks/utils/timelineDuplicateUtils";
 import type { TimelineEditorHandle } from "../timeline/TimelineEditor";
 import type { EditorEffectSection } from "../types";
 import type { VideoPlaybackRef } from "../VideoPlayback";
@@ -17,7 +19,6 @@ import { useClipRegionCommands } from "./useClipRegionCommands";
 import { useCursorTelemetry } from "./useCursorTelemetry";
 import { useEditorGlobalInteractions } from "./useEditorGlobalInteractions";
 import { useEditorPlaybackControls } from "./useEditorPlaybackControls";
-import { useFreshRecordingAutoZoom } from "./useFreshRecordingAutoZoom";
 import { useTimelineProjection } from "./useTimelineProjection";
 import { useZoomRegionCommands } from "./useZoomRegionCommands";
 
@@ -25,7 +26,6 @@ type Input = {
 	t: ReturnType<typeof useI18n>["t"];
 	shortcuts: ReturnType<typeof useShortcuts>["shortcuts"];
 	isMac: boolean;
-	appPlatform: string;
 	timeline: ReturnType<typeof useTimelineState>;
 	appearance: ReturnType<typeof useAppearanceState>;
 	videoPath: string | null;
@@ -35,10 +35,7 @@ type Input = {
 	currentTime: number;
 	isPlaying: boolean;
 	previewVolume: number;
-	loading: boolean;
-	isPreviewReady: boolean;
 	setActiveEffectSection: Dispatch<SetStateAction<EditorEffectSection>>;
-	setAutoSuggestZoomsTrigger: Dispatch<SetStateAction<number>>;
 	videoPlaybackRef: RefObject<VideoPlaybackRef | null>;
 	timelineRef: RefObject<TimelineEditorHandle | null>;
 	nextZoomIdRef: MutableRefObject<number>;
@@ -49,19 +46,27 @@ type Input = {
 	clipInitializedRef: MutableRefObject<boolean>;
 	autoFullTrackClipIdRef: MutableRefObject<string | null>;
 	autoFullTrackClipEndMsRef: MutableRefObject<number | null>;
-	autoSuggestedVideoPathRef: MutableRefObject<string | null>;
-	pendingFreshRecordingAutoZoomPathRef: MutableRefObject<string | null>;
-	pendingFreshRecordingAutoSuggestTimeoutRef: MutableRefObject<number | null>;
-	pendingFreshRecordingAutoSuggestTelemetryCountRef: MutableRefObject<number>;
 	handleUndo: () => void;
 	handleRedo: () => void;
 };
+
+type CopiedTimelineRegion =
+	| { kind: "zoom"; region: ReturnType<typeof useTimelineState>["zoomRegions"][number] }
+	| {
+			kind: "annotation";
+			region: ReturnType<typeof useTimelineState>["annotationRegions"][number];
+	  }
+	| { kind: "audio"; region: ReturnType<typeof useTimelineState>["audioRegions"][number] };
 
 export function useTimelineEditingController(input: Input) {
 	const { timeline } = input;
 	const handleSourceFallbackLoadError = useCallback((error: unknown) => {
 		toast.warning(
-			`Could not load companion audio source: ${summarizeErrorMessage(getErrorMessage(error))}`,
+			translate(
+				"notifications.companionAudioError",
+				"Could not load companion audio source: {{error}}",
+				{ error: summarizeErrorMessage(getErrorMessage(error)) },
+			),
 			{ duration: 10000 },
 		);
 	}, []);
@@ -70,9 +75,8 @@ export function useTimelineEditingController(input: Input) {
 		videoSourcePath: input.videoSourcePath,
 		duration: input.duration,
 		loopCursor: input.appearance.loopCursor,
+		alwaysUsePointerCursor: input.appearance.alwaysUsePointerCursor,
 		timeline,
-		pendingFreshRecordingAutoZoomPathRef: input.pendingFreshRecordingAutoZoomPathRef,
-		autoSuggestedVideoPathRef: input.autoSuggestedVideoPathRef,
 	});
 	const projection = useTimelineProjection({
 		timeline,
@@ -105,6 +109,8 @@ export function useTimelineEditingController(input: Input) {
 		videoPlaybackRef: input.videoPlaybackRef,
 		timelineRef: input.timelineRef,
 		playSourceAudioPreview: audio.playSourceAudioPreview,
+		clipRegions: timeline.clipRegions,
+		zoomRegions: projection.effectiveZoomRegions,
 		timelinePlayheadTime: projection.timelinePlayheadTime,
 		timelineDuration: projection.timelineDuration,
 	});
@@ -125,7 +131,6 @@ export function useTimelineEditingController(input: Input) {
 	});
 	const zoomCommands = useZoomRegionCommands({
 		setSelectedClipId: timeline.setSelectedClipId,
-		videoPath: input.videoPath,
 		setZoomRegions: timeline.setZoomRegions,
 		selectedZoomId: timeline.selectedZoomId,
 		setSelectedZoomId: timeline.setSelectedZoomId,
@@ -134,8 +139,6 @@ export function useTimelineEditingController(input: Input) {
 		setSelectedCaptionId: timeline.setSelectedCaptionId,
 		setActiveEffectSection: input.setActiveEffectSection,
 		nextZoomIdRef: input.nextZoomIdRef,
-		autoSuggestedVideoPathRef: input.autoSuggestedVideoPathRef,
-		pendingFreshRecordingAutoZoomPathRef: input.pendingFreshRecordingAutoZoomPathRef,
 	});
 	const handleSelectAnnotation = useCallback(
 		(id: string | null) => {
@@ -155,31 +158,14 @@ export function useTimelineEditingController(input: Input) {
 			timeline.setSelectedCaptionId,
 		],
 	);
-	const freshZoom = useFreshRecordingAutoZoom({
-		appPlatform: input.appPlatform,
-		videoPath: input.videoPath,
-		loading: input.loading,
-		isPreviewReady: input.isPreviewReady,
-		duration: input.duration,
-		cursorTelemetryCount: timeline.cursorTelemetry.length,
-		normalizedCursorTelemetry: cursor.normalizedCursorTelemetry,
-		zoomRegions: timeline.zoomRegions,
-		setZoomRegions: timeline.setZoomRegions,
-		setAutoSuggestZoomsTrigger: input.setAutoSuggestZoomsTrigger,
-		videoPlaybackRef: input.videoPlaybackRef,
-		autoSuggestedVideoPathRef: input.autoSuggestedVideoPathRef,
-		pendingFreshRecordingAutoZoomPathRef: input.pendingFreshRecordingAutoZoomPathRef,
-		pendingFreshRecordingAutoSuggestTimeoutRef:
-			input.pendingFreshRecordingAutoSuggestTimeoutRef,
-		pendingFreshRecordingAutoSuggestTelemetryCountRef:
-			input.pendingFreshRecordingAutoSuggestTelemetryCountRef,
-	});
 	const clipCommands = useClipRegionCommands({
+		getSourceAudioTrackSettingsForClip: audio.getSourceAudioTrackSettingsForClip,
 		setAnnotationRegions: timeline.setAnnotationRegions,
 		setAudioRegions: timeline.setAudioRegions,
 		sourceDurationMs: input.duration * 1000,
 		clipRegions: timeline.clipRegions,
 		setClipRegions: timeline.setClipRegions,
+		setSourceAudioTrackSettingsByClip: timeline.setSourceAudioTrackSettingsByClip,
 		zoomRegions: timeline.zoomRegions,
 		setZoomRegions: timeline.setZoomRegions,
 		selectedClipId: timeline.selectedClipId,
@@ -190,6 +176,7 @@ export function useTimelineEditingController(input: Input) {
 		setSelectedCaptionId: timeline.setSelectedCaptionId,
 		setActiveEffectSection: input.setActiveEffectSection,
 		nextClipIdRef: input.nextClipIdRef,
+		nextZoomIdRef: input.nextZoomIdRef,
 		t: input.t,
 	});
 	const audioCommands = useAudioRegionCommands({
@@ -213,6 +200,96 @@ export function useTimelineEditingController(input: Input) {
 		nextAnnotationZIndexRef: input.nextAnnotationZIndexRef,
 	});
 
+	const copiedRegionRef = useRef<CopiedTimelineRegion | null>(null);
+
+	const getSelectedRegion = (): CopiedTimelineRegion | null => {
+		const zoom = timeline.zoomRegions.find(({ id }) => id === timeline.selectedZoomId);
+		if (zoom) return { kind: "zoom", region: zoom };
+		const annotation = timeline.annotationRegions.find(
+			({ id }) => id === timeline.selectedAnnotationId,
+		);
+		if (annotation) return { kind: "annotation", region: annotation };
+		const audioRegion = timeline.audioRegions.find(({ id }) => id === timeline.selectedAudioId);
+		if (audioRegion) return { kind: "audio", region: audioRegion };
+		return null;
+	};
+
+	const copySelectedRegion = () => {
+		const selected = getSelectedRegion();
+		if (!selected) return false;
+		copiedRegionRef.current = selected;
+		return true;
+	};
+
+	/** Places a copy after the source and returns it, or null when there is no room. */
+	const insertRegionCopy = (copied: CopiedTimelineRegion): CopiedTimelineRegion | null => {
+		const totalMs = Math.round(projection.timelineDuration * 1000);
+
+		if (copied.kind === "zoom") {
+			const span = placeSpanAfter(copied.region, totalMs, timeline.zoomRegions);
+			if (span) {
+				const region = {
+					...copied.region,
+					...span,
+					id: `zoom-${input.nextZoomIdRef.current++}`,
+				};
+				timeline.setZoomRegions((current) => [...current, region]);
+				zoomCommands.handleSelectZoom(region.id);
+				return { kind: "zoom", region };
+			}
+		} else if (copied.kind === "annotation") {
+			const span = placeSpanAfter(copied.region, totalMs);
+			if (span) {
+				const region = {
+					...copied.region,
+					...span,
+					id: `annotation-${input.nextAnnotationIdRef.current++}`,
+					zIndex: input.nextAnnotationZIndexRef.current++,
+				};
+				timeline.setAnnotationRegions((current) => [...current, region]);
+				handleSelectAnnotation(region.id);
+				return { kind: "annotation", region };
+			}
+		} else {
+			const trackIndex = copied.region.trackIndex ?? 0;
+			const sameTrack = timeline.audioRegions.filter(
+				(region) => (region.trackIndex ?? 0) === trackIndex,
+			);
+			const span = placeSpanAfter(copied.region, totalMs, sameTrack);
+			if (span) {
+				const region = {
+					...copied.region,
+					...span,
+					id: `audio-${input.nextAudioIdRef.current++}`,
+				};
+				timeline.setAudioRegions((current) => [...current, region]);
+				audioCommands.handleSelectAudio(region.id);
+				return { kind: "audio", region };
+			}
+		}
+
+		toast.warning(
+			translate(
+				"notifications.timelineDuplicateNoRoom",
+				"There is no room to duplicate this item.",
+			),
+		);
+		return null;
+	};
+
+	const pasteCopiedRegion = () => {
+		const copied = copiedRegionRef.current;
+		if (!copied) return false;
+		// Chain repeated pastes so each copy lands after the previous one.
+		copiedRegionRef.current = insertRegionCopy(copied) ?? copied;
+		return true;
+	};
+
+	const duplicateSelectedRegion = () => {
+		const selected = getSelectedRegion();
+		if (selected) insertRegionCopy(selected);
+	};
+
 	useEditorGlobalInteractions({
 		timeline,
 		videoPlaybackRef: input.videoPlaybackRef,
@@ -234,6 +311,8 @@ export function useTimelineEditingController(input: Input) {
 		audioCommands,
 		annotationCommands,
 		handleSelectAnnotation,
-		handleAutoSuggestZoomsConsumed: freshZoom.handleAutoSuggestZoomsConsumed,
+		duplicateSelectedRegion,
+		copySelectedRegion,
+		pasteCopiedRegion,
 	};
 }

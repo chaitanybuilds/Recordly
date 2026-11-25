@@ -1,5 +1,9 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type { CaptionModelDownloadProgress, CaptionModelId } from "../src/shared/captionModels";
+import type { CloudBillingInput } from "../src/types/cloudBilling";
+import type { HudOverlayRegion } from "./hudOverlayBounds";
 import type { RecordingSessionData } from "./ipc/types";
+import { invokeWithDiagnostics, sendOperationDiagnostic } from "./preloadDiagnostics";
 
 type NativeVideoExportWriteResult = { success: boolean; error?: string };
 type NativeVideoAudioMuxMetrics = {
@@ -70,6 +74,7 @@ type NativeStaticLayoutMetrics = NativeVideoAudioMuxMetrics & {
 type NativeStaticLayoutProgress = {
 	sessionId?: string;
 	backend?: NativeStaticLayoutChunkMetric["backend"];
+	nvidiaCudaFailed?: boolean;
 	stage?: "preparing" | "finalizing";
 	elapsedMs?: number;
 	averageFps?: number;
@@ -85,6 +90,7 @@ type NativeVideoMetadataProbe = {
 	streamStartTime?: number;
 	streamDuration?: number;
 	frameRate: number;
+	frameRateSource?: "metadata" | "fallback";
 	codec: string;
 	hasAudio: boolean;
 	audioCodec?: string;
@@ -184,8 +190,24 @@ function settleNativeVideoExportPendingRequests(
 }
 
 contextBridge.exposeInMainWorld("electronAPI", {
+	setAppLocale: (locale: string) => ipcRenderer.invoke("set-app-locale", locale),
+	optimizeGif: (requestId: string, data: ArrayBuffer) =>
+		ipcRenderer.invoke("optimize-gif", requestId, data),
+	cancelGifOptimization: (requestId: string) =>
+		ipcRenderer.invoke("cancel-gif-optimization", requestId),
+	writeClipboardText: (text: string) => ipcRenderer.invoke("clipboard:writeText", text),
+	authStorageAvailable: () => ipcRenderer.invoke("auth-storage:available"),
+	authStorageMigrate: (items: Record<string, string>) =>
+		ipcRenderer.invoke("auth-storage:migrate", items),
+	authStorageGetItem: (key: string) => ipcRenderer.invoke("auth-storage:get", key),
+	authStorageSetItem: (key: string, value: string) =>
+		ipcRenderer.invoke("auth-storage:set", key, value),
+	authStorageRemoveItem: (key: string) => ipcRenderer.invoke("auth-storage:remove", key),
 	hudOverlaySetIgnoreMouse: (ignore: boolean) => {
 		ipcRenderer.send("hud-overlay-set-ignore-mouse", ignore);
+	},
+	hudOverlaySetPopoverOpen: (open: boolean) => {
+		ipcRenderer.send("hud-overlay-set-popover-open", open);
 	},
 	hudOverlaySetSourceSelectionActive: (active: boolean) => {
 		ipcRenderer.send("hud-overlay-set-source-selection-active", active);
@@ -199,6 +221,11 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	hudOverlayClose: () => {
 		ipcRenderer.send("hud-overlay-close");
 	},
+	onHudOverlayRestored: (callback: () => void) => {
+		const listener = () => callback();
+		ipcRenderer.on("hud-overlay-restored", listener);
+		return () => ipcRenderer.removeListener("hud-overlay-restored", listener);
+	},
 	getEditorMode: () => ipcRenderer.invoke("get-editor-mode"),
 	onEditorModeChanged: (callback: (inEditor: boolean) => void) => {
 		const listener = (_event: Electron.IpcRendererEvent, inEditor: boolean) =>
@@ -211,6 +238,18 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	},
 	hudOverlaySetWebcamPreviewVisible: (visible: boolean) => {
 		ipcRenderer.send("hud-overlay-set-webcam-preview-visible", visible);
+	},
+	hudOverlaySetInteractiveBounds: (
+		bounds: Array<{
+			left: number;
+			top: number;
+			right: number;
+			bottom: number;
+			shape?: "ellipse";
+		}> | null,
+		recordingShape?: HudOverlayRegion[],
+	) => {
+		ipcRenderer.send("hud-overlay-set-interactive-bounds", bounds, recordingShape);
 	},
 	getHudOverlayCaptureProtection: () => {
 		return ipcRenderer.invoke("get-hud-overlay-capture-protection");
@@ -226,6 +265,13 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	},
 	listAssetDirectory: (relativeDir: string) => {
 		return ipcRenderer.invoke("list-asset-directory", relativeDir);
+	},
+	getDesktopWallpaper: () => {
+		return ipcRenderer.invoke("get-desktop-wallpaper") as Promise<{
+			success: boolean;
+			path?: string;
+			error?: string;
+		}>;
 	},
 	readLocalFile: (filePath: string) => {
 		return ipcRenderer.invoke("read-local-file", filePath);
@@ -328,7 +374,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			editedAudioMimeType?: string | null;
 		};
 	}) => {
-		return ipcRenderer.invoke("native-static-layout-export", options) as Promise<{
+		return invokeWithDiagnostics("native-static-layout-export", options) as Promise<{
 			success: boolean;
 			tempPath?: string;
 			encoderName?: string;
@@ -356,8 +402,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		bitrate: number;
 		encodingMode: "fast" | "balanced" | "quality";
 		inputMode?: "rawvideo" | "h264-stream";
+		deliveryProfile?: "cloud";
 	}) => {
-		return ipcRenderer.invoke("native-video-export-start", options);
+		return invokeWithDiagnostics("native-video-export-start", options);
 	},
 	nativeVideoExportWriteFrame: (sessionId: string, frameData: Uint8Array) => {
 		ensureNativeVideoExportWriteResultListener();
@@ -434,7 +481,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		}>;
 	},
 	nativeVideoExportCancel: (sessionId: string) => {
-		return ipcRenderer.invoke("native-video-export-cancel", sessionId).finally(() => {
+		return invokeWithDiagnostics("native-video-export-cancel", sessionId).finally(() => {
 			settleNativeVideoExportPendingRequests(sessionId, {
 				success: false,
 				error: "Native video export session was cancelled",
@@ -478,7 +525,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			editedAudioMimeType?: string | null;
 		},
 	) => {
-		return ipcRenderer.invoke("mux-exported-video-audio-from-path", videoPath, options);
+		return invokeWithDiagnostics("mux-exported-video-audio-from-path", videoPath, options);
 	},
 	openExportStream: (options?: { extension?: string }) => {
 		return ipcRenderer.invoke("export-stream-open", options);
@@ -487,7 +534,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		return ipcRenderer.invoke("export-stream-write", streamId, position, chunk);
 	},
 	closeExportStream: (streamId: string, options?: { abort?: boolean }) => {
-		return ipcRenderer.invoke("export-stream-close", streamId, options);
+		return invokeWithDiagnostics("export-stream-close", streamId, options);
 	},
 	finalizeExportedVideo: (payload: {
 		tempPath: string;
@@ -502,7 +549,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			}>;
 		};
 	}) => {
-		return ipcRenderer.invoke("finalize-exported-video", payload);
+		return invokeWithDiagnostics("finalize-exported-video", payload);
 	},
 	discardExportedTemp: (tempPath: string) => {
 		return ipcRenderer.invoke("discard-exported-temp", tempPath);
@@ -513,36 +560,72 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	getSources: async (opts: Electron.SourcesOptions) => {
 		return await ipcRenderer.invoke("get-sources", opts);
 	},
-	showRecordingPermissions: () => ipcRenderer.invoke("show-recording-permissions"),
-	onRecordingPermissionsRequested: (callback: () => void) => {
+	showRecordingPermissions: () => invokeWithDiagnostics("show-recording-permissions"),
+	showRecordingHud: () => invokeWithDiagnostics("show-recording-hud"),
+	showOnboardingWindow: (options?: { preview?: boolean }) =>
+		invokeWithDiagnostics("show-onboarding-window", options),
+	...(process.platform === "darwin" || process.platform === "win32"
+		? { replayOnboardingIntro: () => ipcRenderer.invoke("replay-onboarding-intro") }
+		: {}),
+	closeOnboardingWindow: () => ipcRenderer.invoke("close-onboarding-window"),
+	resolveStartupOnboarding: (action: "show" | "continue" | "restart") =>
+		ipcRenderer.invoke("resolve-startup-onboarding", action),
+	reportOnboardingIntro: (stage: "ready" | "finished" | "skipped") =>
+		ipcRenderer.send("onboarding-intro", stage),
+	onOnboardingIntroShown: (callback: () => void) => {
 		const listener = () => callback();
-		ipcRenderer.on("recording-permissions-requested", listener);
-		return () => ipcRenderer.removeListener("recording-permissions-requested", listener);
+		ipcRenderer.on("onboarding-intro-shown", listener);
+		return () => ipcRenderer.removeListener("onboarding-intro-shown", listener);
 	},
-	showRecordingHud: () => ipcRenderer.invoke("show-recording-hud"),
+	waitForOnboardingBanner: () => ipcRenderer.invoke("wait-for-onboarding-banner"),
+	onOnboardingSoundtrackStart: (callback: () => void) => {
+		const listener = () => callback();
+		ipcRenderer.on("onboarding-soundtrack-start", listener);
+		ipcRenderer.send("onboarding-soundtrack-ready");
+		return () => ipcRenderer.removeListener("onboarding-soundtrack-start", listener);
+	},
 	createProjectFile: (data: unknown, thumbnail?: string | null) =>
-		ipcRenderer.invoke("create-project-file", data, thumbnail),
+		invokeWithDiagnostics("create-project-file", data, thumbnail),
 	renameLibraryProject: (path: string, name: string) =>
-		ipcRenderer.invoke("rename-library-project", path, name),
-	trashProjectFiles: (paths: string[]) => ipcRenderer.invoke("trash-project-files", paths),
-	showProjectDashboard: () => ipcRenderer.invoke("show-project-dashboard"),
+		invokeWithDiagnostics("rename-library-project", path, name),
+	reviewProjectDeletion: (paths: string[], protectedSources?: string[]) =>
+		ipcRenderer.invoke("review-project-deletion", paths, protectedSources),
+	trashProjectFiles: (
+		paths: string[],
+		options?: { includeSources?: boolean; protectedSources?: string[] },
+	) => invokeWithDiagnostics("trash-project-files", paths, options),
+	showProjectDashboard: () => invokeWithDiagnostics("show-project-dashboard"),
+	openLoadingRecordingEditor: () => invokeWithDiagnostics("open-loading-recording-editor"),
+	waitForRecordingEditor: () => invokeWithDiagnostics("wait-for-recording-editor"),
+	finishRecordingEditor: (error?: string) =>
+		invokeWithDiagnostics("finish-recording-editor", error),
 	switchToEditor: () => {
-		return ipcRenderer.invoke("switch-to-editor");
+		return invokeWithDiagnostics("switch-to-editor");
 	},
 	openSourceSelector: () => {
 		return ipcRenderer.invoke("open-source-selector");
 	},
+	isWaylandScreenCastMissing: () => ipcRenderer.invoke("is-wayland-screencast-missing"),
 	selectSource: (source: ProcessedDesktopSource) => {
-		return ipcRenderer.invoke("select-source", source);
+		return invokeWithDiagnostics("select-source", source);
 	},
 	showSourceHighlight: (source: ProcessedDesktopSource) => {
 		return ipcRenderer.invoke("show-source-highlight", source);
 	},
 	pickCaptureTarget: () => {
-		return ipcRenderer.invoke("pick-capture-target");
+		return invokeWithDiagnostics("pick-capture-target");
 	},
 	completeCapturePick: (pick: CapturePick | null) => {
-		return ipcRenderer.invoke("complete-capture-pick", pick);
+		return invokeWithDiagnostics("complete-capture-pick", pick);
+	},
+	resizeCaptureWindow: (input: { windowId: string; width: number; height: number }) => {
+		return ipcRenderer.invoke("resize-capture-window", input);
+	},
+	onCapturePickerWindowResized: (callback: (window: CapturePickerWindow) => void) => {
+		const listener = (_event: Electron.IpcRendererEvent, window: CapturePickerWindow) =>
+			callback(window);
+		ipcRenderer.on("capture-picker-window-resized", listener);
+		return () => ipcRenderer.removeListener("capture-picker-window-resized", listener);
 	},
 	getCapturePickerContext: (displayId: number) => {
 		return ipcRenderer.invoke("get-capture-picker-context", displayId);
@@ -570,22 +653,26 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			microphoneLabel?: string;
 		},
 	) => {
-		return ipcRenderer.invoke("start-native-screen-recording", source, options);
+		return invokeWithDiagnostics("start-native-screen-recording", source, options);
 	},
 	stopNativeScreenRecording: () => {
-		return ipcRenderer.invoke("stop-native-screen-recording");
+		return invokeWithDiagnostics("stop-native-screen-recording");
 	},
+	recoverRecordingOwner: () => ipcRenderer.invoke("recover-recording-owner"),
+	reserveRecordingSession: () => invokeWithDiagnostics("reserve-recording-session"),
+	releaseRecordingStartup: (token: string) =>
+		ipcRenderer.send("recording-startup-finished", token),
 	recoverNativeScreenRecording: () => {
-		return ipcRenderer.invoke("recover-native-screen-recording");
+		return invokeWithDiagnostics("recover-native-screen-recording");
 	},
 	getLastNativeCaptureDiagnostics: () => {
 		return ipcRenderer.invoke("get-last-native-capture-diagnostics");
 	},
 	pauseNativeScreenRecording: () => {
-		return ipcRenderer.invoke("pause-native-screen-recording");
+		return invokeWithDiagnostics("pause-native-screen-recording");
 	},
 	resumeNativeScreenRecording: () => {
-		return ipcRenderer.invoke("resume-native-screen-recording");
+		return invokeWithDiagnostics("resume-native-screen-recording");
 	},
 	pauseCursorCapture: (pausedAtMs?: number) => {
 		return ipcRenderer.invoke("pause-cursor-capture", pausedAtMs);
@@ -594,11 +681,19 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		return ipcRenderer.invoke("resume-cursor-capture", resumedAtMs);
 	},
 	startFfmpegRecording: (source: ProcessedDesktopSource) => {
-		return ipcRenderer.invoke("start-ffmpeg-recording", source);
+		return invokeWithDiagnostics("start-ffmpeg-recording", source);
 	},
 	stopFfmpegRecording: () => {
-		return ipcRenderer.invoke("stop-ffmpeg-recording");
+		return invokeWithDiagnostics("stop-ffmpeg-recording");
 	},
+	openRecordingFileStream: (fileName: string, mimeType: string) =>
+		invokeWithDiagnostics("open-recording-file-stream", fileName, mimeType),
+	appendRecordingFileStream: (streamId: string, chunk: ArrayBuffer) =>
+		ipcRenderer.invoke("append-recording-file-stream", streamId, chunk),
+	closeRecordingFileStream: (streamId: string, durationMs?: number) =>
+		invokeWithDiagnostics("close-recording-file-stream", streamId, durationMs),
+	discardRecordingFileStream: (streamId: string) =>
+		ipcRenderer.invoke("discard-recording-file-stream", streamId),
 	storeRecordedVideo: (videoData: ArrayBuffer, fileName: string) => {
 		return ipcRenderer.invoke("store-recorded-video", videoData, fileName);
 	},
@@ -634,8 +729,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	getRecordedVideoPath: () => {
 		return ipcRenderer.invoke("get-recorded-video-path");
 	},
-	setRecordingState: (recording: boolean) => {
-		return ipcRenderer.invoke("set-recording-state", recording);
+	beginWindowsRecordingCursorCapture: () =>
+		ipcRenderer.invoke("begin-windows-recording-cursor-capture"),
+	setRecordingState: (recording: boolean, startedAtMs?: number) => {
+		return ipcRenderer.invoke("set-recording-state", recording, startedAtMs);
 	},
 	setCursorScale: (scale: number) => {
 		return ipcRenderer.invoke("set-cursor-scale", scale);
@@ -689,17 +786,29 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		return ipcRenderer.invoke("get-accessibility-permission-status");
 	},
 	requestAccessibilityPermission: () => {
-		return ipcRenderer.invoke("request-accessibility-permission");
+		return invokeWithDiagnostics("request-accessibility-permission");
 	},
 	getScreenRecordingPermissionStatus: () => {
 		return ipcRenderer.invoke("get-screen-recording-permission-status");
 	},
-	openScreenRecordingPreferences: () => {
-		return ipcRenderer.invoke("open-screen-recording-preferences");
+	getMediaPermissionStatus: () => {
+		return ipcRenderer.invoke("get-media-permission-status");
 	},
-	openAccessibilityPreferences: () => {
-		return ipcRenderer.invoke("open-accessibility-preferences");
+	requestMediaPermission: (device: "microphone" | "camera") =>
+		invokeWithDiagnostics("request-media-permission", device),
+	openMediaPermissionPreferences: (device: "microphone" | "camera") => {
+		return ipcRenderer.invoke("open-media-permission-preferences", device);
 	},
+	openScreenRecordingPreferences: (preview?: boolean) => {
+		return invokeWithDiagnostics("open-screen-recording-preferences", preview);
+	},
+	startPermissionAccessoryDrag: () => ipcRenderer.invoke("start-permission-accessory-drag"),
+	closePermissionAccessory: () => ipcRenderer.invoke("close-permission-accessory"),
+	openAccessibilityPreferences: (preview?: boolean) => {
+		return invokeWithDiagnostics("open-accessibility-preferences", preview);
+	},
+	suggestExportFileName: (fileName: string, sidecarFormat?: "srt" | "vtt" | "both") =>
+		ipcRenderer.invoke("suggest-export-file-name", fileName, sidecarFormat),
 	saveExportedVideo: (
 		videoData: ArrayBuffer,
 		fileName: string,
@@ -712,7 +821,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			}>;
 		},
 	) => {
-		return ipcRenderer.invoke("save-exported-video", videoData, fileName, captionSidecar);
+		return invokeWithDiagnostics("save-exported-video", videoData, fileName, captionSidecar);
 	},
 	writeExportedVideoToPath: (
 		videoData: ArrayBuffer,
@@ -733,11 +842,17 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			captionSidecar,
 		);
 	},
-	openVideoFilePicker: (options?: { includeProjects?: boolean }) => {
-		return ipcRenderer.invoke("open-video-file-picker", options);
+	importWallpaperVideo: (file: File) => {
+		return ipcRenderer.invoke("import-wallpaper-video", webUtils.getPathForFile(file));
+	},
+	openVideoFilePicker: (options?: {
+		includeProjects?: boolean;
+		preserveProjectPath?: boolean;
+	}) => {
+		return invokeWithDiagnostics("open-video-file-picker", options);
 	},
 	openAudioFilePicker: () => {
-		return ipcRenderer.invoke("open-audio-file-picker");
+		return invokeWithDiagnostics("open-audio-file-picker");
 	},
 	openWhisperExecutablePicker: () => {
 		return ipcRenderer.invoke("open-whisper-executable-picker");
@@ -774,19 +889,67 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		ipcRenderer.on("whisper-small-model-download-progress", listener);
 		return () => ipcRenderer.removeListener("whisper-small-model-download-progress", listener);
 	},
+	getCaptionModelStatus: (modelId: CaptionModelId) =>
+		ipcRenderer.invoke("get-caption-model-status", modelId),
+	downloadCaptionModel: (modelId: CaptionModelId) =>
+		invokeWithDiagnostics("download-caption-model", modelId),
+	deleteCaptionModel: (modelId: CaptionModelId) =>
+		ipcRenderer.invoke("delete-caption-model", modelId),
+	onCaptionModelDownloadProgress: (callback: (state: CaptionModelDownloadProgress) => void) => {
+		const listener = (
+			_event: Electron.IpcRendererEvent,
+			payload: CaptionModelDownloadProgress,
+		) => callback(payload);
+		ipcRenderer.on("caption-model-download-progress", listener);
+		return () => ipcRenderer.removeListener("caption-model-download-progress", listener);
+	},
+
+	getParakeetModelStatus: () => {
+		return ipcRenderer.invoke("get-parakeet-model-status");
+	},
+	downloadParakeetModel: () => {
+		return ipcRenderer.invoke("download-parakeet-model");
+	},
+	deleteParakeetModel: () => {
+		return ipcRenderer.invoke("delete-parakeet-model");
+	},
+	onParakeetModelDownloadProgress: (
+		callback: (state: {
+			status: "idle" | "downloading" | "downloaded" | "error";
+			progress: number;
+			path?: string | null;
+			error?: string;
+		}) => void,
+	) => {
+		const listener = (
+			_event: Electron.IpcRendererEvent,
+			payload: {
+				status: "idle" | "downloading" | "downloaded" | "error";
+				progress: number;
+				path?: string | null;
+				error?: string;
+			},
+		) => callback(payload);
+		ipcRenderer.on("parakeet-model-download-progress", listener);
+		return () => ipcRenderer.removeListener("parakeet-model-download-progress", listener);
+	},
 	generateAutoCaptions: (options: {
+		captionModelId?: CaptionModelId;
 		videoPath: string;
 		whisperExecutablePath?: string;
-		whisperModelPath: string;
+		whisperModelPath?: string;
+		engine?: "parakeet" | "whisper";
+		parakeetModelPath?: string;
 		language?: string;
 	}) => {
-		return ipcRenderer.invoke("generate-auto-captions", options);
+		return invokeWithDiagnostics("generate-auto-captions", options);
 	},
 	setCurrentVideoPath: (
 		path: string,
 		options?: {
 			preserveProjectPath?: boolean;
 			hideOverlayCursorByDefault?: boolean;
+			captureSourceKind?: "screen" | "window";
 		},
 	) => {
 		return ipcRenderer.invoke("set-current-video-path", path, options);
@@ -797,6 +960,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			webcamPath?: string | null;
 			timeOffsetMs?: number;
 			hideOverlayCursorByDefault?: boolean;
+			captureSourceKind?: "screen" | "window";
 		},
 		options?: { preserveProjectPath?: boolean },
 	) => {
@@ -822,19 +986,24 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	getRecordingThumbnail: (filePath: string) =>
 		ipcRenderer.invoke("get-recording-thumbnail", filePath),
 	finishRecordingImport: (keepPath: string, commit?: boolean) =>
-		ipcRenderer.invoke("finish-recording-import", keepPath, commit),
+		invokeWithDiagnostics("finish-recording-import", keepPath, commit),
 	cancelRecordingImport: () => ipcRenderer.invoke("cancel-recording-import"),
+	cacheProjectThumbnail: (projectPath: string, revision: string, dataUrl: string) =>
+		ipcRenderer.invoke("cache-project-thumbnail", projectPath, revision, dataUrl),
 	getProjectPreview: (projectPath: string) =>
 		ipcRenderer.invoke("get-project-preview", projectPath),
+	findDuplicateRecordingSources: () => ipcRenderer.invoke("find-duplicate-recording-sources"),
 	listRecordings: (includeSources?: boolean) =>
-		ipcRenderer.invoke("list-recordings", includeSources),
+		invokeWithDiagnostics("list-recordings", includeSources),
 	setRecordingsRemoved: (paths: string[], removed: boolean) =>
 		ipcRenderer.invoke("set-recordings-removed", paths, removed),
+	trashRecordingSources: (paths: string[], protectedSources?: string[]) =>
+		invokeWithDiagnostics("trash-recording-sources", paths, protectedSources),
 	importRecording: (
 		currentPath: string,
 		recordingPath: string,
 		webcam?: import("../src/types/recordingLibrary").RecordingWebcamSource,
-	) => ipcRenderer.invoke("import-recording", currentPath, recordingPath, webcam),
+	) => invokeWithDiagnostics("import-recording", currentPath, recordingPath, webcam),
 	deleteRecordingFile: (filePath: string) => {
 		return ipcRenderer.invoke("delete-recording-file", filePath);
 	},
@@ -849,7 +1018,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		existingProjectPath?: string,
 		thumbnailDataUrl?: string | null,
 	) => {
-		return ipcRenderer.invoke(
+		return invokeWithDiagnostics(
 			"save-project-file",
 			projectData,
 			suggestedName,
@@ -872,10 +1041,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		);
 	},
 	loadProjectFile: () => {
-		return ipcRenderer.invoke("load-project-file");
+		return invokeWithDiagnostics("load-project-file");
 	},
 	loadCurrentProjectFile: () => {
-		return ipcRenderer.invoke("load-current-project-file");
+		return invokeWithDiagnostics("load-current-project-file");
 	},
 	getProjectsDirectory: () => {
 		return ipcRenderer.invoke("get-projects-directory");
@@ -891,19 +1060,22 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		return () => ipcRenderer.removeListener("project-library-thumbnail-ready", listener);
 	},
 	listProjectFiles: () => {
-		return ipcRenderer.invoke("list-project-files");
+		return invokeWithDiagnostics("list-project-files");
 	},
 	openProjectFileAtPath: (filePath: string) => {
-		return ipcRenderer.invoke("open-project-file-at-path", filePath);
+		return invokeWithDiagnostics("open-project-file-at-path", filePath);
+	},
+	relinkProjectRecording: (filePath: string) => {
+		return invokeWithDiagnostics("relink-project-recording", filePath);
 	},
 	openProjectsDirectory: () => {
 		return ipcRenderer.invoke("open-projects-directory");
 	},
 	installDownloadedUpdate: () => {
-		return ipcRenderer.invoke("install-downloaded-update");
+		return invokeWithDiagnostics("install-downloaded-update");
 	},
 	downloadAvailableUpdate: (installAfterDownload?: boolean) => {
-		return ipcRenderer.invoke("download-available-update", installAfterDownload);
+		return invokeWithDiagnostics("download-available-update", installAfterDownload);
 	},
 	deferDownloadedUpdate: (delayMs?: number) => {
 		return ipcRenderer.invoke("defer-downloaded-update", delayMs);
@@ -917,12 +1089,24 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	getCurrentUpdateToastPayload: () => {
 		return ipcRenderer.invoke("get-current-update-toast-payload");
 	},
+	listReleaseVersions: () => ipcRenderer.invoke("list-release-versions"),
+	downloadReleaseVersion: (tag: string) => invokeWithDiagnostics("download-release-version", tag),
 	getUpdateStatusSummary: () => {
 		return ipcRenderer.invoke("get-update-status-summary");
 	},
 	getExperimentalUpdatesEnabled: () => {
 		return ipcRenderer.invoke("get-experimental-updates-enabled");
 	},
+	getAutomaticUpdateDownloadsEnabled: () =>
+		ipcRenderer.invoke("get-automatic-update-downloads-enabled"),
+	setAutomaticUpdateDownloadsEnabled: (enabled: boolean) =>
+		ipcRenderer.invoke("set-automatic-update-downloads-enabled", enabled),
+	getApplicationPreferences: () => ipcRenderer.invoke("get-application-preferences"),
+	setApplicationPreferences: (patch: {
+		showInDock?: boolean;
+		hideWhileRecording?: boolean;
+		launchAtLogin?: boolean;
+	}) => invokeWithDiagnostics("set-application-preferences", patch),
 	setExperimentalUpdatesEnabled: (enabled: boolean) => {
 		return ipcRenderer.invoke("set-experimental-updates-enabled", enabled);
 	},
@@ -930,7 +1114,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		return ipcRenderer.invoke("preview-update-toast");
 	},
 	checkForAppUpdates: () => {
-		return ipcRenderer.invoke("check-for-app-updates");
+		return invokeWithDiagnostics("check-for-app-updates");
 	},
 	onUpdateToastStateChanged: (
 		callback: (
@@ -999,10 +1183,22 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		return () => ipcRenderer.removeListener("menu-save-project-as", listener);
 	},
 	getWindowChrome: () => ipcRenderer.invoke("get-window-chrome"),
-	onWindowChromeChanged: (callback: (chrome: { trafficLightsVisible: boolean }) => void) => {
+	windowControl: (action: "minimize" | "maximize" | "close") =>
+		ipcRenderer.invoke("window-control", action),
+	onWindowChromeChanged: (
+		callback: (chrome: {
+			trafficLightsVisible: boolean;
+			customControls?: boolean;
+			maximized?: boolean;
+		}) => void,
+	) => {
 		const listener = (
 			_event: Electron.IpcRendererEvent,
-			chrome: { trafficLightsVisible: boolean },
+			chrome: {
+				trafficLightsVisible: boolean;
+				customControls?: boolean;
+				maximized?: boolean;
+			},
 		) => callback(chrome);
 		ipcRenderer.on("window-chrome-changed", listener);
 		return () => ipcRenderer.removeListener("window-chrome-changed", listener);
@@ -1032,6 +1228,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	revealInFolder: (filePath: string) => {
 		return ipcRenderer.invoke("reveal-in-folder", filePath);
 	},
+	cloudShareBeginExport: (input: {
+		endpoint: string;
+		token: string;
+		title: string;
+		uploadId: string;
+	}) => invokeWithDiagnostics("cloud-share-begin-export", input),
 	cloudShareUpload: (input: {
 		filePath: string;
 		endpoint: string;
@@ -1039,14 +1241,19 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		title?: string;
 		notes?: string;
 		uploadId?: string;
-	}) => ipcRenderer.invoke("cloud-share-upload", input),
+	}) => invokeWithDiagnostics("cloud-share-upload", input),
 	cloudShareManage: (input: {
 		endpoint: string;
 		token: string;
 		action: "list" | "delete";
 		shareCode?: string;
-	}) => ipcRenderer.invoke("cloud-share-manage", input),
-	cloudShareCancel: (uploadId: string) => ipcRenderer.invoke("cloud-share-cancel", uploadId),
+		cursor?: string;
+	}) => invokeWithDiagnostics("cloud-share-manage", input),
+	cloudBilling: (input: CloudBillingInput) => invokeWithDiagnostics("cloud-billing", input),
+	cloudBillingCancel: () => ipcRenderer.invoke("cloud-billing-cancel"),
+	cloudShareUpdateToken: (input: { uploadId: string; token: string }) =>
+		ipcRenderer.invoke("cloud-share-update-token", input),
+	cloudShareCancel: (uploadId: string) => invokeWithDiagnostics("cloud-share-cancel", uploadId),
 	onCloudShareProgress: (
 		callback: (progress: {
 			uploadId: string;
@@ -1074,7 +1281,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		return ipcRenderer.invoke("get-shortcuts");
 	},
 	saveShortcuts: (shortcuts: unknown) => {
-		return ipcRenderer.invoke("save-shortcuts", shortcuts);
+		return invokeWithDiagnostics("save-shortcuts", shortcuts);
 	},
 	getEditorStartupView: (): "home" | "editor" => ipcRenderer.sendSync("get-editor-startup-view"),
 	getAppSetting: (key: string) => {
@@ -1084,6 +1291,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		};
 		return result?.success ? (result.value ?? null) : null;
 	},
+	getAppSettingWithStatus: (key: string) => {
+		const result = ipcRenderer.sendSync("app-settings:get", key) as {
+			success?: boolean;
+			found?: boolean;
+			value?: unknown;
+		};
+		return result?.success === true && typeof result.found === "boolean"
+			? { success: true as const, found: result.found, value: result.value ?? null }
+			: { success: false as const, value: null };
+	},
 	setAppSetting: (key: string, value: unknown) => {
 		const result = ipcRenderer.sendSync("app-settings:set", key, value) as {
 			success?: boolean;
@@ -1092,6 +1309,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	},
 	setHasUnsavedChanges: (hasChanges: boolean) => {
 		ipcRenderer.send("set-has-unsaved-changes", hasChanges);
+	},
+	setExportInProgress: (active: boolean) => {
+		ipcRenderer.send("set-export-in-progress", active);
 	},
 	onRequestSaveBeforeClose: (callback: () => Promise<boolean>) => {
 		const listener = async (_event: Electron.IpcRendererEvent, requestId: unknown) => {
@@ -1109,8 +1329,17 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	isNativeWindowsCaptureAvailable: () =>
 		ipcRenderer.invoke("is-native-windows-capture-available"),
 	muxNativeWindowsRecording: (expectedDurationMs?: number) =>
-		ipcRenderer.invoke("mux-native-windows-recording", expectedDurationMs),
+		invokeWithDiagnostics("mux-native-windows-recording", expectedDurationMs),
 	hideOsCursor: () => ipcRenderer.invoke("hide-cursor"),
+	appendExportDiagnostic: (entry: string) =>
+		ipcRenderer.invoke("export-diagnostics:append", entry),
+	getExportDiagnostics: () => ipcRenderer.invoke("export-diagnostics:read"),
+	appendAppDiagnostics: (entries: string[]) =>
+		ipcRenderer.invoke("app-diagnostics:append", entries),
+	recordOperationDiagnostic: sendOperationDiagnostic,
+	getAppDiagnostics: () => ipcRenderer.invoke("app-diagnostics:read"),
+	getSupportDeviceInfo: () => ipcRenderer.invoke("app-diagnostics:device"),
+	getExportRuntimeInfo: () => ipcRenderer.invoke("export-diagnostics:runtime"),
 	getAppVersion: () => ipcRenderer.invoke("app:getVersion"),
 	getAnnouncements: () => ipcRenderer.invoke("announcements:get"),
 	getRecordingPreferences: () => ipcRenderer.invoke("get-recording-preferences"),
@@ -1121,11 +1350,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		systemAudioEnabled?: boolean;
 		webcamEnabled?: boolean;
 		webcamDeviceId?: string;
-	}) => ipcRenderer.invoke("set-recording-preferences", prefs),
+		floatingWebcamPreviewVisible?: boolean;
+	}) => invokeWithDiagnostics("set-recording-preferences", prefs),
 	getCountdownDelay: () => ipcRenderer.invoke("get-countdown-delay"),
 	setCountdownDelay: (delay: number) => ipcRenderer.invoke("set-countdown-delay", delay),
 	finishRecordingStartup: () => ipcRenderer.invoke("finish-recording-startup"),
-	startCountdown: (seconds: number) => ipcRenderer.invoke("start-countdown", seconds),
+	startCountdown: (seconds: number) => invokeWithDiagnostics("start-countdown", seconds),
 	cancelCountdown: () => ipcRenderer.invoke("cancel-countdown"),
 	getActiveCountdown: () => ipcRenderer.invoke("get-active-countdown"),
 	onCountdownTick: (callback: (seconds: number) => void) => {

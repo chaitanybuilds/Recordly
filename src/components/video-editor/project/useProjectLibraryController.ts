@@ -1,7 +1,11 @@
 /* biome-ignore-all lint/correctness/useExhaustiveDependencies: grouped editor domain objects contain the thumbnail renderer dependencies. */
 import { type RefObject, useCallback, useEffect, useRef } from "react";
-import { PROJECT_THUMBNAIL_WIDTH, PROJECT_THUMBNAIL_HEIGHT } from "@/lib/projectThumbnail";
 import { FrameRenderer } from "@/lib/exporter/frameRenderer";
+import { beginAppOperation, recordAppDiagnostic } from "@/lib/feedback/diagnostics";
+import {
+	captureProjectThumbnailCanvas,
+	getProjectThumbnailRenderSize,
+} from "@/lib/projectThumbnailCanvas";
 import { toFileUrl } from "../projectPersistence";
 import type { useAppearanceState } from "../state/useAppearanceState";
 import type { useProjectState } from "../state/useProjectState";
@@ -9,6 +13,7 @@ import type { useTimelineState } from "../state/useTimelineState";
 import { getClipSourceEndMs, getClipSourceStartMs, type SpeedRegion } from "../types";
 import type { VideoPlaybackRef } from "../VideoPlayback";
 import { findPreviewClipAtTimelineTime } from "../videoPlayback/clipPlayback";
+import { applyDefaultCursorShape } from "../videoPlayback/cursorShapeOverride";
 
 type Input = {
 	project: ReturnType<typeof useProjectState>;
@@ -26,7 +31,7 @@ export function useProjectLibraryController({
 	videoPlaybackRef,
 	effectiveShowCursor,
 }: Input) {
-	const { setProjectLibraryEntries, setProjectLibraryLoading } = project;
+	const { setProjectLibraryEntries, setProjectLibraryLoading, setProjectLibraryError } = project;
 	const {
 		backgroundBlur,
 		borderRadius,
@@ -54,6 +59,8 @@ export function useProjectLibraryController({
 		zoomSmoothness,
 		cursorStyle,
 		cursorSway,
+		cursorIdleHide,
+		alwaysUsePointerCursor,
 		padding,
 		resolvedWebcamVideoUrl,
 		shadowIntensity,
@@ -80,14 +87,19 @@ export function useProjectLibraryController({
 	const thumbnailUpdates = useRef(
 		new Map<string, { thumbnailPath: string; updatedAt: number }>(),
 	);
-	const refreshProjectLibrary = useCallback(async () => {
+	const refreshProjectLibrary = useCallback(async (parentOperationId?: string) => {
+		const operation = beginAppOperation("project.library-load", parentOperationId);
+		const started = performance.now();
+		recordAppDiagnostic("project library load started");
 		setProjectLibraryLoading(true);
 		try {
+			operation.step("list-files");
 			const result = await window.electronAPI.listProjectFiles();
 			if (!result.success) {
 				throw new Error(result.error || "Failed to load project library");
 			}
 
+			operation.step("apply-entries");
 			setProjectLibraryEntries(
 				result.entries.map((entry) => {
 					const ready = thumbnailUpdates.current.get(entry.path);
@@ -100,8 +112,23 @@ export function useProjectLibraryController({
 			for (const key of thumbnailUpdates.current.keys()) {
 				if (!paths.has(key)) thumbnailUpdates.current.delete(key);
 			}
+			setProjectLibraryError(null);
+			operation.finish("succeeded");
+			recordAppDiagnostic(
+				`project library loaded count=${result.entries.length} elapsedMs=${Math.round(performance.now() - started)}`,
+			);
 		} catch (projectLibraryError) {
+			operation.finish("failed");
 			console.warn("Unable to refresh project library:", projectLibraryError);
+			recordAppDiagnostic(
+				`project library load failed elapsedMs=${Math.round(performance.now() - started)}`,
+				projectLibraryError,
+			);
+			setProjectLibraryError(
+				projectLibraryError instanceof Error
+					? projectLibraryError.message
+					: String(projectLibraryError),
+			);
 		} finally {
 			setProjectLibraryLoading(false);
 		}
@@ -126,11 +153,9 @@ export function useProjectLibraryController({
 		const previewHandle = videoPlaybackRef.current;
 		const previewVideo = previewHandle?.video ?? null;
 
-		const targetWidth = PROJECT_THUMBNAIL_WIDTH;
-		const targetHeight = PROJECT_THUMBNAIL_HEIGHT;
-
 		const previewWidth = previewHandle?.containerRef.current?.clientWidth || 1920;
 		const previewHeight = previewHandle?.containerRef.current?.clientHeight || 1080;
+		const renderSize = getProjectThumbnailRenderSize(previewWidth / previewHeight);
 		const frameTimestampUs = 0;
 
 		if (previewVideo && previewVideo.videoWidth > 0 && previewVideo.videoHeight > 0) {
@@ -171,8 +196,7 @@ export function useProjectLibraryController({
 				}
 				frameRenderer = new FrameRenderer({
 					timelineEffects: true,
-					width: targetWidth,
-					height: targetHeight,
+					...renderSize,
 					wallpaper,
 					zoomRegions,
 					showShadow: shadowIntensity > 0,
@@ -224,7 +248,10 @@ export function useProjectLibraryController({
 					})(),
 					previewWidth,
 					previewHeight,
-					cursorTelemetry,
+					cursorTelemetry: applyDefaultCursorShape(
+						cursorTelemetry,
+						alwaysUsePointerCursor,
+					),
 					showCursor: effectiveShowCursor,
 					cursorStyle,
 					cursorSize,
@@ -246,6 +273,7 @@ export function useProjectLibraryController({
 					cursorClickBounce,
 					cursorClickBounceDuration,
 					cursorSway,
+					cursorIdleHide,
 				});
 				await frameRenderer.initialize();
 				await frameRenderer.renderFrame(
@@ -255,7 +283,11 @@ export function useProjectLibraryController({
 					undefined,
 					frameTimestampUs,
 				);
-				return frameRenderer.getCanvas().toDataURL("image/png");
+				return captureProjectThumbnailCanvas(
+					frameRenderer.getCanvas(),
+					renderSize.width,
+					renderSize.height,
+				);
 			} catch (thumbnailRenderError) {
 				console.warn(
 					"Unable to render thumbnail from composed frame:",
@@ -300,6 +332,8 @@ export function useProjectLibraryController({
 		zoomSmoothness,
 		cursorStyle,
 		cursorSway,
+		cursorIdleHide,
+		alwaysUsePointerCursor,
 		cursorTelemetry,
 		clipRegions,
 		padding,

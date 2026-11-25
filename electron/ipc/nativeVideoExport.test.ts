@@ -5,6 +5,7 @@ import {
 	buildNativeConcatArgs,
 	buildNativeCudaOverlayStaticLayoutArgs,
 	buildNativeCudaScaleCpuPadStaticLayoutArgs,
+	buildNativeH264StreamExportArgs,
 	buildNativePrecompositedStaticLayoutArgs,
 	buildNativeStaticBackgroundRenderArgs,
 	buildNativeStaticLayoutChunks,
@@ -163,7 +164,7 @@ describe("native static layout command builders", () => {
 		expect(args).toEqual(expect.arrayContaining([...FFMPEG_BT709_VIDEO_COLOR_ARGS]));
 	});
 
-	it("converts full-range canvas pixels and tags native H.264 as BT.709 video range", () => {
+	it("converts full-range canvas pixels to video range with an sRGB transfer", () => {
 		const args = buildNativeVideoExportArgs(
 			"h264_videotoolbox",
 			{
@@ -179,17 +180,32 @@ describe("native static layout command builders", () => {
 		expect(args).toEqual(
 			expect.arrayContaining([
 				"-vf",
-				"vflip,scale=in_range=full:out_range=tv:sws_dither=bayer",
+				"vflip,scale=in_range=full:out_range=tv:sws_dither=bayer:out_color_matrix=bt709,setparams=range=limited:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709",
 				"-colorspace",
 				"bt709",
 				"-color_primaries",
 				"bt709",
 				"-color_trc",
-				"bt709",
+				"iec61966-2-1",
 				"-color_range",
 				"tv",
 			]),
 		);
+	});
+
+	it("labels the sRGB transfer in the copied H.264 stream and its MP4 container", () => {
+		const args = buildNativeH264StreamExportArgs({ frameRate: 30, outputPath: "out.mp4" });
+		expect(args.slice(-9)).toEqual([
+			"-c:v",
+			"copy",
+			"-bsf:v",
+			"h264_metadata=transfer_characteristics=13",
+			"-color_trc",
+			"iec61966-2-1",
+			"-movflags",
+			"+faststart",
+			"out.mp4",
+		]);
 	});
 
 	it("builds the stable CUDA scale plus CPU pad fallback command", () => {
@@ -224,7 +240,7 @@ describe("native static layout command builders", () => {
 			outputPath: "background.png",
 			backgroundImagePath: "wallpaper.jpg",
 			maskPath: "mask.pgm",
-			shadowIntensity: 0.67,
+			shadowIntensity: 0.5,
 		});
 		const filterComplex = args[args.indexOf("-filter_complex") + 1];
 
@@ -232,9 +248,17 @@ describe("native static layout command builders", () => {
 		expect(filterComplex).toContain(
 			"scale=w=1920:h=1080:force_original_aspect_ratio=increase,crop=w=1920:h=1080",
 		);
-		expect(filterComplex).toContain("split=3");
-		expect(filterComplex).toContain("gblur=sigma=32.16:steps=2");
-		expect(filterComplex).toContain("overlay=x=119:y=35:format=auto");
+		expect(filterComplex).toContain("split=2");
+		expect(filterComplex).toContain("gblur=sigma=84:steps=2");
+		expect(filterComplex).toContain("gblur=sigma=9:steps=2");
+		// Reserve three blur sigmas plus the vertical offset, keeping the visible
+		// shadow aligned with the content while preventing its outer blur clipping.
+		// At 1920px, scale all shadow dimensions by 3 relative to the preview.
+		// 50% is the original full strength: ceil(84 * 3 + 12 * 3) = 288px per side.
+		expect(filterComplex).toContain(
+			"pad=w=2112:h=1440:x=288:y=324:color=black,gblur=sigma=84:steps=2",
+		);
+		expect(filterComplex).toContain("overlay=x=-96:y=-180:format=auto");
 		expect(args).toEqual(expect.arrayContaining(["-frames:v", "1", "background.png"]));
 	});
 
@@ -283,6 +307,9 @@ describe("native static layout command builders", () => {
 		const pixels = roundedMask.subarray(header.length);
 		expect(pixels[0]).toBeLessThan(255);
 		expect(pixels[4 * 8 + 4]).toBe(255);
+		expect([...pixels.subarray(0, 8)]).toEqual([...pixels.subarray(56, 64)]);
+		expect([...pixels.subarray(0, 8)]).toEqual([...pixels.subarray(0, 8)].reverse());
+		expect(pixels[1 * 8 + 1]).toBe(255);
 	});
 
 	it("splits long exports into bounded chunks", () => {

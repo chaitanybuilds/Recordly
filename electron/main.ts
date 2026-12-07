@@ -15,6 +15,7 @@ import {
 	systemPreferences,
 	Tray,
 } from "electron";
+import { hasCompletedOnboarding } from "../src/shared/onboarding";
 import { activateFromDesktopIcon } from "./appActivation";
 import { createAppLinkRelay, findActivationLink, shouldForwardPlainLaunch } from "./appLinkRelay";
 import { initializeInstanceSession, RECORDINGS_DIR } from "./appPaths";
@@ -39,9 +40,11 @@ import {
 	cleanupAllExportStreams,
 	cleanupNativeVideoExportSessions,
 	getSelectedSourceId,
+	killLinuxPortalCaptureProcess,
 	killWindowsCaptureProcess,
 	registerIpcHandlers,
 } from "./ipc/handlers";
+import { prewarmMonitorHandles } from "./ipc/monitorResolver";
 import { recordingFocus } from "./ipc/recording/focus";
 import { clearRecordingTrashUndo } from "./ipc/recording/library";
 import { setRecordingZoomShortcutActive } from "./ipc/recording/zoomShortcut";
@@ -97,6 +100,7 @@ import {
 	getStartupOnboardingWindow,
 	getUpdateToastWindow,
 	hideUpdateToastWindow,
+	isHudHiddenByUser,
 	isHudOverlayMousePassthroughSupported,
 	reassertHudOverlayMousePassthrough as reassertHudOverlayMouseState,
 	replayOnboardingIntro,
@@ -173,7 +177,8 @@ app.on("web-contents-created", (_event, contents) => {
 });
 
 function configureGpuAccelerationSwitches() {
-	const { useAngle, useGl, disableFeatures } = getGpuSwitches(process.platform, process.env);
+	const { useAngle, useGl, disableFeatures, enableSoftwareWebGl, allowWebGlAfterGpuReset } =
+		getGpuSwitches(process.platform, process.env);
 	if (useAngle) {
 		app.commandLine.appendSwitch("use-angle", useAngle);
 	}
@@ -182,6 +187,12 @@ function configureGpuAccelerationSwitches() {
 	}
 	if (disableFeatures && disableFeatures.length > 0) {
 		app.commandLine.appendSwitch("disable-features", disableFeatures.join(","));
+	}
+	if (enableSoftwareWebGl) {
+		app.commandLine.appendSwitch("enable-unsafe-swiftshader");
+	}
+	if (allowWebGlAfterGpuReset) {
+		app.commandLine.appendSwitch("disable-domain-blocking-for-3d-apis");
 	}
 }
 
@@ -251,13 +262,17 @@ ipcMain.handle("set-app-locale", (event, locale: unknown) => {
 		throw new Error("Invalid app locale request");
 	}
 	setNativeLocale(locale);
-	writeAppSetting("recordly.locale", locale);
 	setupApplicationMenu();
 	updateTrayMenu(desktopRecordingActive);
 	refreshDesktopPresenceLocale();
 	const onboarding = getOnboardingWindow();
 	if (onboarding && !onboarding.isDestroyed()) onboarding.setTitle(nativeT("welcome"));
-	return true;
+	try {
+		return writeAppSetting("recordly.locale", locale);
+	} catch (error) {
+		console.warn("Could not save app locale:", error);
+		return false;
+	}
 });
 
 function isHudWebContents(webContents: Electron.WebContents | null): boolean {
@@ -524,12 +539,16 @@ function createWindow() {
 	}
 
 	if (app.isPackaged) {
-		// Relaunching from System Settings must not skip the rest of the first-run tour.
-		showOnboardingWindow({ intro: claimFirstRunIntro(), startup: true });
+		showOnboardingWindow({
+			intro: claimFirstRunIntro(),
+			startup: true,
+			permissionsOnly: hasCompletedOnboarding(readAppSetting),
+		});
 		return;
 	}
 
-	if (IS_DEV && !devOnboardingShown) {
+	// Dev restarts happen constantly; only preview onboarding when asked to.
+	if (IS_DEV && process.env.RECORDLY_DEV_ONBOARDING === "1" && !devOnboardingShown) {
 		devOnboardingShown = true;
 		showOnboardingWindow({ preview: true }).once("closed", () => {
 			if (!isAppQuitting) createRecordingControls();
@@ -551,6 +570,7 @@ function createRecordingControls() {
 	try {
 		const createdHudWindow = createHudOverlayWindow();
 		mainWindow = createdHudWindow;
+		prewarmMonitorHandles();
 		createdHudWindow.once("closed", () => {
 			recordingFocus.stop();
 			if (mainWindow === createdHudWindow) {
@@ -833,7 +853,11 @@ function createTray() {
 }
 
 function shouldUseTray() {
-	return process.platform === "linux" || desktopPresenceNeedsTray();
+	return (
+		process.platform === "linux" ||
+		(process.platform === "win32" && isHudHiddenByUser()) ||
+		desktopPresenceNeedsTray()
+	);
 }
 
 function getPublicAssetPath(filename: string) {
@@ -1270,6 +1294,7 @@ app.on("before-quit", () => {
 		console.warn("Could not clear recording undo cache", error),
 	);
 	killWindowsCaptureProcess();
+	killLinuxPortalCaptureProcess();
 	showCursor();
 	void cleanupAllExportStreams();
 });

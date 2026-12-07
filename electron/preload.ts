@@ -221,11 +221,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	hudOverlayClose: () => {
 		ipcRenderer.send("hud-overlay-close");
 	},
-	onHudOverlayRestored: (callback: () => void) => {
-		const listener = () => callback();
-		ipcRenderer.on("hud-overlay-restored", listener);
-		return () => ipcRenderer.removeListener("hud-overlay-restored", listener);
-	},
 	getEditorMode: () => ipcRenderer.invoke("get-editor-mode"),
 	onEditorModeChanged: (callback: (inEditor: boolean) => void) => {
 		const listener = (_event: Electron.IpcRendererEvent, inEditor: boolean) =>
@@ -280,7 +275,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		return ipcRenderer.invoke("generate-wallpaper-thumbnail", filePath);
 	},
 	probeNativeVideoMetadata: (filePath: string) => {
-		return ipcRenderer.invoke("probe-native-video-metadata", filePath) as Promise<{
+		return invokeWithDiagnostics("probe-native-video-metadata", filePath) as Promise<{
 			success: boolean;
 			metadata?: NativeVideoMetadataProbe;
 			error?: string;
@@ -371,6 +366,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			editedTrackStrategy?: "filtergraph-fast-path" | "offline-render-fallback";
 			editedTrackSegments?: Array<{ startMs: number; endMs: number; speed: number }>;
 			editedAudioData?: ArrayBuffer;
+			editedAudioPath?: string;
 			editedAudioMimeType?: string | null;
 		};
 	}) => {
@@ -452,12 +448,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			editedTrackStrategy?: "filtergraph-fast-path" | "offline-render-fallback";
 			editedTrackSegments?: Array<{ startMs: number; endMs: number; speed: number }>;
 			editedAudioData?: ArrayBuffer;
+			editedAudioPath?: string;
 			editedAudioMimeType?: string | null;
 		},
 	) => {
-		return ipcRenderer
-			.invoke("native-video-export-finish", sessionId, options)
-			.then((result) => {
+		return invokeWithDiagnostics("native-video-export-finish", sessionId, options).then(
+			(result) => {
 				settleNativeVideoExportPendingRequests(
 					sessionId,
 					result?.success
@@ -472,7 +468,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
 				);
 
 				return result;
-			}) as Promise<{
+			},
+		) as Promise<{
 			success: boolean;
 			data?: Uint8Array;
 			encoderName?: string;
@@ -500,6 +497,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			editedTrackStrategy?: "filtergraph-fast-path" | "offline-render-fallback";
 			editedTrackSegments?: Array<{ startMs: number; endMs: number; speed: number }>;
 			editedAudioData?: ArrayBuffer;
+			editedAudioPath?: string;
 			editedAudioMimeType?: string | null;
 		},
 	) => {
@@ -522,13 +520,14 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			editedTrackStrategy?: "filtergraph-fast-path" | "offline-render-fallback";
 			editedTrackSegments?: Array<{ startMs: number; endMs: number; speed: number }>;
 			editedAudioData?: ArrayBuffer;
+			editedAudioPath?: string;
 			editedAudioMimeType?: string | null;
 		},
 	) => {
 		return invokeWithDiagnostics("mux-exported-video-audio-from-path", videoPath, options);
 	},
 	openExportStream: (options?: { extension?: string }) => {
-		return ipcRenderer.invoke("export-stream-open", options);
+		return invokeWithDiagnostics("export-stream-open", options);
 	},
 	writeExportStreamChunk: (streamId: string, position: number, chunk: Uint8Array) => {
 		return ipcRenderer.invoke("export-stream-write", streamId, position, chunk);
@@ -636,6 +635,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	getSelectedSource: () => {
 		return ipcRenderer.invoke("get-selected-source");
 	},
+	getSelectedWindowIcon: (sourceId: string) =>
+		ipcRenderer.invoke("get-selected-window-icon", sourceId),
 	onSelectedSourceChanged: (callback: (source: ProcessedDesktopSource | null) => void) => {
 		const listener = (
 			_event: Electron.IpcRendererEvent,
@@ -651,6 +652,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			capturesMicrophone?: boolean;
 			microphoneDeviceId?: string;
 			microphoneLabel?: string;
+			startLinuxCapturePaused?: boolean;
 		},
 	) => {
 		return invokeWithDiagnostics("start-native-screen-recording", source, options);
@@ -791,8 +793,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	getScreenRecordingPermissionStatus: () => {
 		return ipcRenderer.invoke("get-screen-recording-permission-status");
 	},
-	getMediaPermissionStatus: () => {
-		return ipcRenderer.invoke("get-media-permission-status");
+	getMediaPermissionStatus: (inspectWindowsCamera?: boolean) => {
+		return ipcRenderer.invoke("get-media-permission-status", inspectWindowsCamera);
 	},
 	requestMediaPermission: (device: "microphone" | "camera") =>
 		invokeWithDiagnostics("request-media-permission", device),
@@ -802,6 +804,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	openScreenRecordingPreferences: (preview?: boolean) => {
 		return invokeWithDiagnostics("open-screen-recording-preferences", preview);
 	},
+	preloadPermissionAccessories: (permissions: ("screen" | "accessibility")[]) =>
+		ipcRenderer.invoke("preload-permission-accessories", permissions),
+	requestRecordingPermissionPrompt: (permission: "screen" | "accessibility") =>
+		invokeWithDiagnostics("request-recording-permission-prompt", permission),
 	startPermissionAccessoryDrag: () => ipcRenderer.invoke("start-permission-accessory-drag"),
 	closePermissionAccessory: () => ipcRenderer.invoke("close-permission-accessory"),
 	openAccessibilityPreferences: (preview?: boolean) => {
@@ -1012,6 +1018,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			{ success: true; url: string } | { success: false }
 		>;
 	},
+	inspectMediaPreview: (previewUrl: string) =>
+		ipcRenderer.invoke("inspect-media-preview", previewUrl),
 	saveProjectFile: (
 		projectData: unknown,
 		suggestedName?: string,
@@ -1301,8 +1309,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			? { success: true as const, found: result.found, value: result.value ?? null }
 			: { success: false as const, value: null };
 	},
-	setAppSetting: (key: string, value: unknown) => {
-		const result = ipcRenderer.sendSync("app-settings:set", key, value) as {
+	setAppSetting: (key: string, value: unknown, expected?: { found: boolean; value: unknown }) => {
+		const result = ipcRenderer.sendSync("app-settings:set", key, value, expected) as {
 			success?: boolean;
 		};
 		return result?.success === true;
@@ -1328,6 +1336,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	},
 	isNativeWindowsCaptureAvailable: () =>
 		ipcRenderer.invoke("is-native-windows-capture-available"),
+	isNativeLinuxPortalCaptureAvailable: () =>
+		ipcRenderer.invoke("is-native-linux-portal-capture-available"),
 	muxNativeWindowsRecording: (expectedDurationMs?: number) =>
 		invokeWithDiagnostics("mux-native-windows-recording", expectedDurationMs),
 	hideOsCursor: () => ipcRenderer.invoke("hide-cursor"),

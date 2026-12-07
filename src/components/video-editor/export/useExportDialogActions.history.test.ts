@@ -1,8 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 
 vi.mock("react", () => ({ useCallback: <T>(value: T) => value }));
-vi.mock("@/components/billing/BillingProvider", () => ({ useOptionalBilling: () => null }));
-vi.mock("@/components/billing/captionFileAccess", () => ({ canExportCaptionFiles: () => false }));
 vi.mock("@/components/billing/upgradePrompts", () => ({
 	useExportUpgradePrompt: () => ({
 		scheduleExportUpgradePrompt: vi.fn(),
@@ -12,7 +10,9 @@ vi.mock("@/components/billing/upgradePrompts", () => ({
 vi.mock("@/components/ui/toast", () => ({
 	toast: { info: vi.fn(), error: vi.fn(), warning: vi.fn() },
 }));
-vi.mock("@/lib/feedback/exportDiagnostics", () => ({ recordExportDiagnostic: vi.fn() }));
+vi.mock("@/lib/feedback/exportDiagnostics", () => ({
+	createExportDiagnostics: () => ({ record: vi.fn(), complete: vi.fn(), stage: vi.fn() }),
+}));
 
 import { toast } from "@/components/ui/toast";
 import { useExportDialogActions } from "./useExportDialogActions";

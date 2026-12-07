@@ -10,6 +10,7 @@ import {
 	getDefaultBorderRadiusPercent,
 	legacyBorderRadiusPixelsToPercent,
 	normalizeProjectEditor,
+	normalizeSavedProjectEditor,
 	resolveVideoUrl,
 } from "./projectPersistence";
 import { ADVANCED_VERTICAL_PADDING_MAX } from "./types";
@@ -129,14 +130,23 @@ describe("normalizeProjectEditor", () => {
 			expect(normalized).not.toHaveProperty(field);
 		}
 	});
-	it("defaults to 8% on macOS and square corners elsewhere", () => {
+	it("defaults to 4% on macOS, 1% on Windows and square corners on Linux", () => {
 		expect(getDefaultBorderRadiusPercent("MacIntel")).toBe(4);
-		expect(getDefaultBorderRadiusPercent("Win32")).toBe(0);
+		expect(getDefaultBorderRadiusPercent("Win32")).toBe(1);
 		expect(getDefaultBorderRadiusPercent("Linux x86_64")).toBe(0);
 	});
 
 	it("clamps radius percentages", () => {
 		expect(normalizeProjectEditor({ borderRadius: 75 }).borderRadius).toBe(50);
+	});
+
+	it("keeps the saved Windows radius rules when the new-project default is rounded", () => {
+		vi.stubGlobal("navigator", { platform: "Win32" });
+		expect(normalizeSavedProjectEditor({}, 1).borderRadius).toBe(0);
+		expect(normalizeSavedProjectEditor({}, 2).borderRadius).toBe(0);
+		expect(normalizeSavedProjectEditor({ borderRadius: 54 }, 1).borderRadius).toBe(5);
+		expect(normalizeSavedProjectEditor({ borderRadius: 7 }, 2).borderRadius).toBe(7);
+		expect(normalizeProjectEditor({}).borderRadius).toBe(1);
 	});
 
 	it("converts legacy 1080p-relative radius pixels to percentages", () => {
@@ -427,6 +437,14 @@ describe("legacy motion preset compatibility", () => {
 		cursorClickBounceDuration: 350,
 	};
 
+	it.each(["focused", "smooth"] as const)("keeps the %s preset saved with 2× strength", (id) => {
+		const saved = { ...CURSOR_MOTION_PRESETS[id], cursorClickBounce: 2 };
+		expect(getMatchingCursorMotionPresetId(saved)).toBe(id);
+		const result = normalizeProjectEditor(saved);
+		expect(getMatchingCursorMotionPresetId(result)).toBe(id);
+		expect(result.cursorClickBounce).toBe(2.5);
+	});
+
 	it("loads a published Smooth tuple as Cinematic rather than Focused", () => {
 		expect(getMatchingCursorMotionPresetId(legacySmooth)).toBe("smooth");
 		const result = normalizeProjectEditor(legacySmooth);
@@ -449,6 +467,7 @@ describe("legacy motion preset compatibility", () => {
 		).toBeNull();
 		const focused = CURSOR_MOTION_PRESETS.focused;
 		expect(normalizeProjectEditor({})).toMatchObject({
+			cursorClickBounce: 2.5,
 			zoomInDurationMs: focused.zoomInDurationMs,
 			zoomOutDurationMs: focused.zoomOutDurationMs,
 			cursorSpringStiffnessMultiplier: focused.cursorSpringStiffnessMultiplier,

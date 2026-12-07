@@ -1,5 +1,47 @@
 import { expect, test } from "@playwright/test";
 
+test("Free owners at the five-share limit can reopen and copy an existing link", async ({
+	page,
+}) => {
+	const url = "https://example.test/s/existing";
+	await page.addInitScript((url) => {
+		localStorage.setItem(
+			"recordly.project-share-links.v1",
+			JSON.stringify({
+				"/fixture.recordly": { url, accountId: "fixture-account", revision: "revision-1" },
+			}),
+		);
+	}, url);
+	await page.goto("/tests/ui/publish.html?free&saved&full");
+	await expect(page.getByTestId("fixture-plan")).toHaveText("free");
+	await page.getByRole("button", { name: "Publish", exact: true }).click();
+	await page.getByRole("row", { name: "Create share link", exact: true }).click();
+	await page.getByRole("button", { name: "Copy link", exact: true }).click();
+	await expect(page.locator("html")).toHaveAttribute("data-copied-share-url", url);
+	await expect(page.getByTestId("fixture-pricing-open")).toHaveText("false");
+	await expect(page.locator("html")).not.toHaveAttribute("data-upload-started");
+});
+
+test("a Free account can publish and copy its fifth share link", async ({ page }) => {
+	await page.goto("/tests/ui/publish.html?free&controlled&switch");
+	await expect(page.getByTestId("fixture-plan")).toHaveText("free");
+	await page.getByRole("button", { name: "Publish", exact: true }).click();
+	const publish = page.getByRole("dialog", { name: "Publish", exact: true });
+	await publish.getByRole("row", { name: "Create share link", exact: true }).click();
+	await publish.getByRole("button", { name: "Share", exact: true }).click();
+	await expect(page.locator("html")).toHaveAttribute("data-upload-started", "true");
+	await expect(publish.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "85");
+	await page
+		.getByRole("button", { name: "Fixture finish upload", exact: true })
+		.evaluate((button: HTMLButtonElement) => button.click());
+	await publish.getByRole("button", { name: "Copy link", exact: true }).click();
+	await expect(page.locator("html")).toHaveAttribute(
+		"data-copied-share-url",
+		"https://example.test/s/preview",
+	);
+	await expect(page.getByTestId("fixture-pricing-open")).toHaveText("false");
+});
+
 for (const full of [false, true]) {
 	test(`Share is immediately clickable while quota is pending (${full ? "full" : "available"})`, async ({
 		page,
@@ -9,14 +51,16 @@ for (const full of [false, true]) {
 		const share = page.getByRole("button", { name: "Share", exact: true });
 		await expect(share).toBeEnabled();
 		await share.click();
-		await expect(page.locator("html")).toHaveAttribute("data-capacity-checks", "2");
+		await expect(page.locator("html")).toHaveAttribute("data-capacity-checks", "1");
 		await expect(page.locator("html")).not.toHaveAttribute("data-preparation-started");
 		await page
 			.getByRole("button", { name: "Fixture finish capacity checks", exact: true })
 			.evaluate((button: HTMLButtonElement) => button.click());
 		if (full) {
 			const menu = page.getByRole("dialog", { name: "Publish", exact: true });
-			await expect(menu.getByRole("alert")).toContainText("You have 5 cloud recordings");
+			await expect(menu.getByRole("alert")).toContainText(
+				"Your cloud storage allowance is full",
+			);
 			await expect(share).toBeDisabled();
 			await expect(page.locator("html")).not.toHaveAttribute("data-preparation-started");
 			const details = page.getByRole("button", { name: "Technical details", exact: true });
@@ -26,7 +70,7 @@ for (const full of [false, true]) {
 			await expect(
 				menu
 					.getByText(
-						"You have 5 cloud recordings. Delete one from Shared before sharing another.",
+						"Your cloud storage allowance is full. Delete a recording from Shared before sharing another.",
 					)
 					.last(),
 			).toBeVisible();
@@ -97,7 +141,7 @@ test("a full cloud quota prevents starting preparation", async ({ page }) => {
 	await page.getByRole("button", { name: "Publish", exact: true }).click();
 	await expect(
 		page.getByText(
-			"You have 5 cloud recordings. Delete one from Shared before sharing another.",
+			"Your cloud storage allowance is full. Delete a recording from Shared before sharing another.",
 		),
 	).toBeVisible();
 	await expect(page.getByRole("button", { name: "Share", exact: true })).toBeDisabled();
@@ -135,7 +179,7 @@ test("switching accounts clears the previous account's cloud quota", async ({ pa
 	await page.getByRole("button", { name: "Publish", exact: true }).click();
 	await expect(
 		page.getByText(
-			"You have 5 cloud recordings. Delete one from Shared before sharing another.",
+			"Your cloud storage allowance is full. Delete a recording from Shared before sharing another.",
 		),
 	).toBeVisible();
 	await page
@@ -143,7 +187,7 @@ test("switching accounts clears the previous account's cloud quota", async ({ pa
 		.evaluate((button: HTMLButtonElement) => button.click());
 	await expect(
 		page.getByText(
-			"You have 5 cloud recordings. Delete one from Shared before sharing another.",
+			"Your cloud storage allowance is full. Delete a recording from Shared before sharing another.",
 		),
 	).toHaveCount(0);
 	await page
@@ -208,7 +252,7 @@ test("deleting from another shared library refreshes a mounted Share quota", asy
 	await expect(page.getByRole("button", { name: "Share", exact: true })).toBeEnabled();
 	await expect(
 		page.getByText(
-			"You have 5 cloud recordings. Delete one from Shared before sharing another.",
+			"Your cloud storage allowance is full. Delete a recording from Shared before sharing another.",
 		),
 	).toHaveCount(0);
 });
@@ -270,6 +314,57 @@ for (const destination of ["Save to device", "Create share link"]) {
 	});
 }
 
+for (const { stage, context, query, error } of [
+	{
+		stage: "storage check",
+		context: "cloud-share-capacity",
+		query: "failed-capacity",
+		error: /Fixture cloud storage check failed/,
+	},
+	{
+		stage: "video preview",
+		context: "cloud-share-preview",
+		query: "controlled&switch",
+		error: /Published video preview failed/,
+	},
+]) {
+	test(`Publish can report a failed ${stage} without sending automatically`, async ({ page }) => {
+		const reports: Record<string, unknown>[] = [];
+		await page.route("**/functions/v1/submit-export-error", async (route) => {
+			reports.push(route.request().postDataJSON());
+			await route.fulfill({ json: { success: true } });
+		});
+		await page.route("https://example.test/v/preview", (route) => route.abort());
+		await page.goto(`/tests/ui/publish.html?${query}`);
+		await page.getByRole("button", { name: "Publish", exact: true }).click();
+		await page.getByRole("row", { name: "Create share link", exact: true }).click();
+		const publish = page.getByRole("dialog", { name: "Publish", exact: true });
+		if (context === "cloud-share-preview") {
+			await publish.getByRole("button", { name: "Share", exact: true }).click();
+			await expect(publish.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "85");
+			await page
+				.getByRole("button", { name: "Fixture finish upload", exact: true })
+				.evaluate((button: HTMLButtonElement) => button.click());
+			await expect(
+				publish.getByRole("button", { name: "Copy link", exact: true }),
+			).toBeEnabled();
+		} else {
+			await expect(
+				publish.getByRole("button", { name: "Try again", exact: true }),
+			).toBeEnabled();
+		}
+		const report = publish.getByRole("button", { name: "Report Error", exact: true });
+		await expect(report).toBeVisible();
+		expect(reports).toHaveLength(0);
+		await report.click();
+		await expect(
+			publish.getByRole("button", { name: "Report sent", exact: true }),
+		).toBeVisible();
+		expect(reports).toHaveLength(1);
+		expect(reports[0]).toMatchObject({ context, error: expect.stringMatching(error) });
+	});
+}
+
 test("publishing omits file-size estimates for both destinations", async ({ page }) => {
 	await page.goto("/tests/ui/publish.html");
 	await page.getByRole("button", { name: "Publish", exact: true }).click();
@@ -291,7 +386,9 @@ test("Publish keeps one inline progress bar from export to link creation", async
 	await expect(progress).toHaveCount(1);
 	await expect(progress).toHaveAttribute("aria-valuenow", "35");
 	await expect(menu.getByRole("status")).toContainText("Preparing the current edit…");
-	await expect(page.getByRole("region", { name: "Create link", exact: true })).toHaveCount(0);
+	await expect(page.getByRole("progressbar", { name: "Create link", exact: true })).toHaveCount(
+		1,
+	);
 	await expect(page.locator(".export-animation")).toHaveCount(0);
 	await expect(page.locator("body")).toHaveAttribute("data-share-armed-before-export", "true");
 	await expect(progress).toBeVisible();
